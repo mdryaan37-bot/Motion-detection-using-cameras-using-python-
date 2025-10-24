@@ -1,0 +1,484 @@
+🚨 Project: Violence Detection from Video (Camera-Based)
+
+Goal: Build a camera-based system that flags potentially violent actions in short video clips (or live streams) and raises alerts. The system should be evaluated on public datasets and include explainability, latency measurements, and strong privacy / abuse-mitigation guidance.
+
+Core components
+
+Video ingest & preprocessing (frames, optical flow)
+
+Model training (spatio-temporal model)
+
+Evaluation (accuracy, F1, precision/recall, ROC, latency)
+
+Real-time inference pipeline (camera → sliding window → alert)
+
+Explainability and audit logs
+
+Privacy, safety, and deployment guidelines
+
+
+
+---
+
+⚙️ Repo layout
+
+violence_detection/
+├─ data/
+│  ├─ datasets/                       # dataset download & preprocess scripts
+│  ├─ processed/                      # preprocessed clips/frames
+├─ src/
+│  ├─ data_prep.py                    # video → frames, clips, optical flow
+│  ├─ datasets.py                     # PyTorch Dataset classes
+│  ├─ models/
+│  │  ├─ cnn_lstm.py                  # CNN frame encoder + LSTM
+│  │  ├─ i3d.py                       # I3D model (inflated 3D conv)
+│  │  └─ slowfast.py                  # placeholder wrapper (optional)
+│  ├─ train.py                        # training loop
+│  ├─ eval.py                         # evaluation, confusion matrix, ROC
+│  ├─ infer_realtime.py               # real-time camera inference & alerts
+│  ├─ utils.py                        # helpers (video io, metrics, logging)
+│  └─ explainability.py               # Grad-CAM / temporal attention visualization
+├─ experiments/
+│  ├─ configs/                        # YAML configs for runs
+├─ outputs/
+│  ├─ checkpoints/
+│  ├─ logs/
+│  └─ visualizations/
+├─ requirements.txt
+├─ README.md
+└─ LICENSE
+
+
+---
+
+📚 Datasets (public suggestions & how to use them)
+
+Use one or more of these public datasets for training/evaluation (small → medium scale):
+
+Hockey Fight Dataset — short clips of hockey fights vs non-fights. Good baseline.
+
+RWF-2000 (Real World Fighting) — 2000 videos with fight / non-fight labels (commonly used).
+
+Violent-Flows — videos annotated for violent scenes (optical flow used in original paper).
+
+Movies / TV violence subsets (careful with copyright).
+
+
+Note: Download dataset per their licenses. Save raw videos under data/datasets/<name>/raw/. The repo contains preprocess scripts to create fixed-length clips and balanced splits.
+
+
+---
+
+🔧 Preprocessing (src/data_prep.py)
+
+Key steps:
+
+Extract frames (e.g., 16–32 frames per clip at 10–25 fps)
+
+Resize / normalize
+
+Optionally compute optical flow (TV-L1) and save as additional channels
+
+Create balanced train/val/test splits
+
+
+Example: extract 16-frame clips with stride 8 for sliding windows.
+
+# src/data_prep.py (excerpt)
+import os, cv2, math
+from pathlib import Path
+import numpy as np
+from tqdm import tqdm
+
+def extract_frames_from_video(video_path, out_dir, frame_size=(224,224), fps_target=15):
+    vid = cv2.VideoCapture(str(video_path))
+    os.makedirs(out_dir, exist_ok=True)
+    frame_count = int(vid.get(cv2.CAP_PROP_FRAME_COUNT))
+    src_fps = vid.get(cv2.CAP_PROP_FPS) or fps_target
+    skip = max(1, int(round(src_fps / fps_target)))
+    i = 0; saved = 0
+    while True:
+        ret, frame = vid.read()
+        if not ret:
+            break
+        if i % skip == 0:
+            frame = cv2.resize(frame, frame_size)
+            cv2.imwrite(os.path.join(out_dir, f"frame_{saved:05d}.jpg"), frame)
+            saved += 1
+        i += 1
+    vid.release()
+    return saved
+
+def make_clips_from_frames(frames_dir, clip_len=16, stride=8, out_clips_dir=None):
+    frames = sorted([str(p) for p in Path(frames_dir).glob("frame_*.jpg")])
+    n = len(frames)
+    out_clips_dir = out_clips_dir or frames_dir + "_clips"
+    os.makedirs(out_clips_dir, exist_ok=True)
+    start_indices = list(range(0, max(1, n-clip_len+1), stride))
+    for s in start_indices:
+        clip_frames = frames[s:s+clip_len]
+        clip_name = f"clip_{s:05d}.npz"
+        arrs = [cv2.imread(f)[:,:,::-1] for f in clip_frames]  # BGR->RGB
+        np.savez_compressed(os.path.join(out_clips_dir,clip_name), frames=np.stack(arrs))
+    return len(start_indices)
+
+Optional optical flow (TV-L1 via OpenCV) computation: useful because violent motion often shows distinctive flow patterns.
+
+
+---
+
+🧠 Models
+
+Two levels of model complexity:
+
+A. Lightweight baseline — Frame CNN + LSTM
+
+Frame encoder: pre-trained ResNet18 backbone (remove final FC)
+
+Temporal module: LSTM (or GRU) over frame embeddings
+
+Classifier: MLP -> binary (Violence / NonViolence)
+
+
+Benefits: fast to train on limited data; good baseline for proof-of-concept.
+
+Key file: src/models/cnn_lstm.py (example)
+
+# src/models/cnn_lstm.py (excerpt)
+import torch.nn as nn
+import torchvision.models as models
+import torch
+
+class CNN_LSTM(nn.Module):
+    def __init__(self, hidden_dim=256, lstm_layers=1, pretrained=True):
+        super().__init__()
+        resnet = models.resnet18(pretrained=pretrained)
+        self.feature_extractor = nn.Sequential(*list(resnet.children())[:-1])  # global pool
+        feat_dim = resnet.fc.in_features
+        self.lstm = nn.LSTM(input_size=feat_dim, hidden_size=hidden_dim, num_layers=lstm_layers, batch_first=True, bidirectional=True)
+        self.classifier = nn.Sequential(
+            nn.Linear(hidden_dim*2, 128),
+            nn.ReLU(),
+            nn.Dropout(0.4),
+            nn.Linear(128, 2)
+        )
+    def forward(self, x):  # x: [B, T, C, H, W]
+        B, T, C, H, W = x.shape
+        x = x.view(B*T, C, H, W)
+        feats = self.feature_extractor(x).view(B, T, -1)  # [B, T, feat_dim]
+        out, _ = self.lstm(feats)
+        out = out[:, -1, :]  # last timestep
+        return self.classifier(out)
+
+B. Spatio-temporal models (state-of-the-art style)
+
+I3D (Inflated 3D ConvNet) — 3D convolutions trained on Kinetics; can be fine-tuned for violence detection.
+
+TSN (Temporal Segment Networks) or SlowFast — multi-scale temporal modeling.
+
+
+These require more compute and data but often yield better accuracy on action detection tasks. Wrap pre-trained weights and fine-tune.
+
+
+---
+
+🏋️ Training (src/train.py)
+
+Key points:
+
+Balanced batches (violence often less frequent)
+
+Data augmentation: random crop, color jitter, horizontal flip (caution: might flip left/right semantics)
+
+Loss: CrossEntropy, optionally focal loss if class imbalance
+
+Learning rate schedule: ReduceLROnPlateau or cosine annealing
+
+Checkpointing and early stopping
+
+
+Example training loop skeleton:
+
+# src/train.py (excerpt)
+import torch, os
+from torch.utils.data import DataLoader
+from datasets import VideoClipDataset  # user-defined wrapper
+from models.cnn_lstm import CNN_LSTM
+import torch.nn as nn, torch.optim as optim
+
+def train(config):
+    train_ds = VideoClipDataset(config.train_clips, transform=config.train_transform)
+    val_ds = VideoClipDataset(config.val_clips, transform=config.val_transform)
+    tr = DataLoader(train_ds, batch_size=config.batch_size, shuffle=True, num_workers=4)
+    vl = DataLoader(val_ds, batch_size=config.batch_size, num_workers=4)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = CNN_LSTM().to(device)
+    criterion = nn.CrossEntropyLoss()
+    optimizer = optim.AdamW(model.parameters(), lr=config.lr, weight_decay=1e-4)
+
+    for epoch in range(config.epochs):
+        model.train()
+        for xb, yb in tr:
+            xb, yb = xb.to(device), yb.to(device)
+            logits = model(xb)
+            loss = criterion(logits, yb)
+            optimizer.zero_grad(); loss.backward(); optimizer.step()
+        # validation, checkpointing...
+
+
+---
+
+📈 Evaluation (src/eval.py)
+
+Evaluate using standard metrics for binary classification and temporal detection:
+
+Accuracy, Precision, Recall, F1
+
+ROC & AUC
+
+Per-clip and per-video evaluations (sliding window → aggregate)
+
+Confusion matrix and error analysis (false positives critical)
+
+
+Compute detection latency (time from violent action onset to first positive flag) for real-time systems.
+
+# src/eval.py (excerpt)
+from sklearn.metrics import classification_report, roc_auc_score, confusion_matrix
+def evaluate(y_true, y_pred, y_score):
+    print(classification_report(y_true, y_pred))
+    print("AUC:", roc_auc_score(y_true, y_score[:,1]))
+    cm = confusion_matrix(y_true, y_pred)
+    return cm
+
+
+---
+
+🔎 Explainability (src/explainability.py)
+
+Grad-CAM on frame encodings to visualize spatial regions influencing decisions.
+
+Temporal attention weights (if you add an attention layer) to visualize which frames contributed most.
+
+Save visualizations to outputs/visualizations/ for auditing.
+
+
+Explainability is required for auditing false positives and building trust.
+
+
+---
+
+▶️ Real-time inference (src/infer_realtime.py)
+
+Design: read frames from camera (webcam / RTSP), maintain a circular buffer of last T frames (e.g., 16), run model every N frames, apply smoothing (temporal majority voting or exponential moving average) to reduce flicker, and raise alerts when smoothed score > threshold.
+
+Example:
+
+# src/infer_realtime.py (excerpt)
+import cv2, time, collections
+import torch
+from models.cnn_lstm import CNN_LSTM
+import numpy as np
+
+def run_realtime(model_path, cam_source=0, clip_len=16, stride=4, threshold=0.6):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = CNN_LSTM().to(device)
+    model.load_state_dict(torch.load(model_path)); model.eval()
+
+    cap = cv2.VideoCapture(cam_source)
+    buffer = collections.deque(maxlen=clip_len)
+    smoothed_score = 0.0
+    alpha = 0.6
+
+    while True:
+        ret, frame = cap.read()
+        if not ret: break
+        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        frame_resized = cv2.resize(frame_rgb, (224,224))
+        buffer.append(frame_resized)
+        if len(buffer) == clip_len:
+            clip = np.stack(buffer).transpose(0,3,1,2)  # T,C,H,W
+            clip = np.expand_dims(clip,0).astype('float32')/255.0
+            xb = torch.tensor(clip).to(device)
+            with torch.no_grad():
+                logits = model(xb)
+                probs = torch.softmax(logits, dim=-1).cpu().numpy()[0]
+            score = probs[1]  # violence prob
+            smoothed_score = alpha*score + (1-alpha)*smoothed_score
+            label = "VIOLENT" if smoothed_score > threshold else "normal"
+            # overlay label and show or trigger alert
+            cv2.putText(frame, f"{label} {smoothed_score:.2f}", (10,30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0,0,255) if label=="VIOLENT" else (0,255,0), 2)
+        cv2.imshow("Violence Detector", frame)
+        if cv2.waitKey(1) & 0xFF == ord('q'): break
+    cap.release(); cv2.destroyAllWindows()
+
+Alerting options: local audio alarm, push notification, store timestamped event to encrypted logs, call operator dashboard.
+
+
+---
+
+🔁 Postprocessing & False Positive Reduction
+
+False positives are a major risk in violence detection. Use layers to reduce them:
+
+Temporal smoothing (voting over window)
+
+Threshold with hysteresis (separate on / off thresholds)
+
+Ensemble of models (flow + RGB)
+
+Context checks: scene (crowd vs. small group), object detection (weapons), face recognition (unknown -> higher caution)
+
+Human-in-the-loop verification: send low-confidence events for human review before escalation
+
+
+
+---
+
+🖥️ Deployment Options
+
+Edge device (Jetson Xavier/Nano): quantize model (TorchScript/ONNX + TensorRT) for low latency. Use camera connected to device; send only metadata or encrypted short clip to server.
+
+Server-based: RTSP camera → edge microservice sends frames to server for inference. Ensure encrypted channels (TLS).
+
+Privacy-preserving: do on-device inference; only share alerts (no raw footage) unless explicit consent / legal requirement.
+
+
+
+---
+
+🔐 Ethics, Privacy & Misuse Mitigation (MUST READ)
+
+Violence detection systems carry major ethical and civil liberties risks. Before ANY deployment:
+
+1. Legal compliance: Confirm laws and regulations around surveillance in target jurisdiction. Get legal counsel.
+
+
+2. Informed consent: Notify people under camera coverage where legally required. Use signage & consent for monitored private areas.
+
+
+3. Minimize data collection: Perform inference on device; do not transmit raw video off device unless necessary and auditable.
+
+
+4. Retention & access control: Store only minimal evidence; encrypt logs; retain for minimal time. Keep an audit trail of who accessed data and why.
+
+
+5. Human-in-the-loop: Always route critical alerts to human operators for verification; do not trigger irreversible automated enforcement actions (e.g., weapon discharge, locks).
+
+
+6. Bias & fairness: Evaluate performance across demographic groups, clothing, lighting, and contexts. Violent actions in some cultures may look different; avoid over-policing of certain communities.
+
+
+7. Transparency & explainability: Provide explainability artifacts (Grad-CAM snippets, timestamps) to allow audit of false positives.
+
+
+8. Scope limitation: Limit usage to clearly justified contexts (e.g., emergency response at public events) and avoid continuous surveillance of private spaces.
+
+
+9. Abuse prevention: Do not make it easy to integrate the system with automatic punitive systems. Enforce policy controls in the code and deployment (role-based access).
+
+
+10. Evaluation: Conduct thorough red-team testing for adversarial examples and spoofing (e.g., people staging fake fights) and maintain an incident response plan.
+
+
+
+If you plan to deploy in public, obtain IRB / ethics board review where applicable.
+
+
+---
+
+✅ Experiments & Ablations to Run
+
+1. Baseline: CNN+LSTM trained on RWF-2000; report F1, Precision (violence class), Recall.
+
+
+2. Flow vs RGB: train models on optical flow only, RGB only, and ensemble.
+
+
+3. Clip length: vary clip length from 8 → 32 frames and measure latency & accuracy.
+
+
+4. Smoothing & voting: quantify reduction in false positives vs latency tradeoff.
+
+
+5. Generalization: train on one dataset, test on another (e.g., RWF → Hockey) — measure domain generalization.
+
+
+6. Adversarial robustness: test with occlusion, low light, crowd density, camera angle changes.
+
+
+
+
+---
+
+🔁 Full README.md (boilerplate you can drop into repo)
+
+# Violence Detection from Cameras
+
+## Overview
+This repository implements a camera-based violence detection prototype. It supports:
+- Data preprocessing (video → frames → clips)
+- Baseline model: ResNet (frame) + LSTM (temporal)
+- Optionally advanced models: I3D / SlowFast
+- Training, evaluation, and real-time inference with webcam/RTSP
+- Explainability (Grad-CAM) and logging
+
+## Quickstart (prototype, single GPU)
+
+1. Create environment:
+```bash
+conda create -n vdetect python=3.10 -y
+conda activate vdetect
+pip install -r requirements.txt
+
+2. Download a dataset (RWF-2000 / Hockey) and put raw videos under data/datasets/<name>/raw/.
+
+
+3. Preprocess:
+
+
+
+python src/data_prep.py --dataset rwf --out_dir data/processed/rwf --fps 15 --clip_len 16 --stride 8
+
+4. Train baseline model:
+
+
+
+python src/train.py --config experiments/configs/cnn_lstm_rwf.yaml
+
+5. Evaluate:
+
+
+
+python src/eval.py --checkpoint outputs/checkpoints/best.pth --test_dir data/processed/rwf/test
+
+6. Real-time demo with webcam:
+
+
+
+python src/infer_realtime.py --checkpoint outputs/checkpoints/best.pth --cam 0
+
+Important Notes on Ethics & Privacy
+
+This repo is for research and prototyping. Do not deploy for continuous public surveillance without:
+
+Legal counsel and explicit approvals
+
+Informed consent where required
+
+Human verification workflows
+
+Privacy safeguards (encryption, minimal retention)
+
+
+See ETHICS.md for full guidance.
+
+Files & Structure
+
+(see repo layout in README)
+
+Citation
+
+
+
